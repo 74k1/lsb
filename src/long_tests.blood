@@ -1,0 +1,53 @@
+namespace lsb
+
+const NOON: i64 = 1_798_200_000
+
+priv fn size_text(size: u64) -> str fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        let out: Output = Output {}
+        let shown: Size = Size.of(Entry { kind: .File, size })
+        shown.print(mut out)
+        assert out.used == shown.width() + 1
+        out.push(UNITS[shown.unit])
+        out.flush()
+        std.sys.Stdio.Capture.stdout_text()?
+    }
+}
+
+priv fn time_text(modified: i64, ahead: i64) -> str fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        let out: Output = Output {}
+        print_time(Entry { modified }, ahead, NOON, mut out)
+        out.flush()
+        std.sys.Stdio.Capture.stdout_text()?
+    }
+}
+
+test "a size has one decimal from 1 KB" {
+    assert size_text(0)? == "0 B"
+    assert size_text(1023)? == "1023 B"
+    assert size_text(1024)? == "1.0 KB"
+    assert size_text(1536)? == "1.5 KB"
+    assert size_text(1048576)? == "1.0 MB"
+    assert size_text(5368709120)? == "5.0 GB"
+    assert size_text(std.u64.MAX)? == "16777216.0 TB"
+}
+
+test "a time in the last year has the time of day, an older time has the year" {
+    assert time_text(NOON, 3600)? == "25 Dec 13:00 "
+    assert time_text(NOON - 364 * DAY, 0)? == "26 Dec 12:00 "
+    assert time_text(NOON - 365 * DAY, 0)? == "25 Dec  2025 "
+}
+
+test "a time in the next year has the time of day, a later time has the year" {
+    assert time_text(NOON + DAY, 0)? == "26 Dec 12:00 "
+    assert time_text(NOON + 365 * DAY, 0)? == "25 Dec  2027 "
+}
+
+test "each time that a file can have gives a text of the same width" {
+    assert time_text(1, 3600)? == " 1 Jan  1970 "
+    assert time_text(-1, 0)? == "31 Dec  1969 "
+    for seconds in [std.i64.MIN, TIME_MIN - 1, TIME_MIN, 0, TIME_MAX, TIME_MAX + 1, std.i64.MAX] {
+        for ahead in [-DAY, 0, DAY] { assert time_text(seconds, ahead)?.len() == 13 || seconds == TIME_MAX }
+    }
+}

@@ -1,0 +1,71 @@
+/// The Nerd Font icon of an entry.
+namespace lsb
+
+pub struct Icon {
+    glyph: str
+    color: str
+}
+
+pub const DIRECTORY_ICON: Icon = Icon { glyph: "󰉋", color: BLUE }
+priv const DRIVE_ICON: Icon = Icon { glyph: "󰋊", color: BLUE }
+priv const FILE_ICON: Icon = Icon { glyph: "󰈤", color: WHITE }
+priv const PIPE_ICON: Icon = Icon { glyph: "󰟥", color: WHITE }
+priv const SOCKET_ICON: Icon = Icon { glyph: "󰐧", color: WHITE }
+priv const SYMLINK_ICON: Icon = Icon { glyph: "", color: WHITE }
+priv const SYMLINK_DIR_ICON: Icon = Icon { glyph: "", color: BLUE }
+priv const EXECUTABLE_ICON: Icon = Icon { glyph: "", color: GREEN }
+priv const IMAGE_ICON: Icon = Icon { glyph: "", color: YELLOW }
+priv const VIDEO_ICON: Icon = Icon { glyph: "󰸬", color: YELLOW }
+priv const CSS_ICON: Icon = Icon { glyph: "", color: "\x1b[38:2:50:167:220m" }
+priv const GO_ICON: Icon = Icon { glyph: "󰟓", color: BLUE }
+priv const HTML_ICON: Icon = Icon { glyph: "", color: "\x1b[38:2:229:76:33m" }
+priv const JAVASCRIPT_ICON: Icon = Icon { glyph: "", color: "\x1b[38:2:233:212:77m" }
+priv const JSON_ICON: Icon = Icon { glyph: "", color: BLUE }
+priv const LUA_ICON: Icon = Icon { glyph: "󰢱", color: BLUE }
+priv const MARKDOWN_ICON: Icon = Icon { glyph: "", color: "" }
+priv const NIX_ICON: Icon = Icon { glyph: "󱄅", color: "\x1b[38:2:127:185:228m" }
+priv const PYTHON_ICON: Icon = Icon { glyph: "", color: YELLOW }
+priv const RUST_ICON: Icon = Icon { glyph: "", color: "" }
+priv const TYPESCRIPT_ICON: Icon = Icon { glyph: "", color: BLUE }
+priv const ZIG_ICON: Icon = Icon { glyph: "", color: "\x1b[38:2:247:164:29m" }
+
+pub fn Icon.of(entry: Entry, name: [u8]) -> Icon {
+    if name.eq(b"flake.lock") { return NIX_ICON }
+    if name.eq(b"go.mod") || name.eq(b"go.sum") { return GO_ICON }
+    match entry.kind {
+        .Block | .Character => DRIVE_ICON,
+        .Directory => DIRECTORY_ICON,
+        .Fifo => PIPE_ICON,
+        .Socket => SOCKET_ICON,
+        .Symlink => if entry.leads_to_directory() { SYMLINK_DIR_ICON } else { SYMLINK_ICON },
+        .File | .Unknown => {
+            if icon_of_extension(name) is .Some(icon) { return icon }
+            if entry.is_executable() { EXECUTABLE_ICON } else { FILE_ICON }
+        },
+    }
+}
+
+priv fn icon_of_extension(name: [u8]) -> Option<Icon> {
+    let dot: u64 = name.len()
+    while dot > 0 && name[dot - 1] != '.' { dot -= 1 }
+    // A dot at the start does not start an extension.
+    if dot < 2 { return .None }
+    let extension: str = std.text.from_utf8_lossy(name[dot..])
+    .Some(match extension {
+        "cjs" | "js" | "jsx" | "mjs" => JAVASCRIPT_ICON,
+        "css" => CSS_ICON,
+        "drv" | "nar" | "nix" => NIX_ICON,
+        "gif" | "jpeg" | "jpg" | "png" | "webp" => IMAGE_ICON,
+        "go" => GO_ICON,
+        "html" => HTML_ICON,
+        "json" => JSON_ICON,
+        "lua" => LUA_ICON,
+        "md" => MARKDOWN_ICON,
+        "mkv" | "mp4" => VIDEO_ICON,
+        "py" => PYTHON_ICON,
+        "rs" => RUST_ICON,
+        "ts" | "tsx" => TYPESCRIPT_ICON,
+        "zig" | "zon" => ZIG_ICON,
+        _ => return .None,
+    })
+}

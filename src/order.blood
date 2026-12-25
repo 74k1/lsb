@@ -1,0 +1,59 @@
+/// The order in which the entries appear.
+namespace lsb
+
+/// An entry in display order. The fields decide most comparisons without a read of the name.
+/// They leave no padding: see `Entry`.
+@derive(Copy)
+pub struct Rank {
+    group: u16 = 0
+    /// The width of the entry in terminal cells.
+    width: u16 = 0
+    /// The index of the entry.
+    index: u32 = 0
+    major: u64 = 0
+    minor: u64 = 0
+}
+
+const RANK_BATCH: u64 = 16384
+
+priv fn fill_ranks(records: [u8], entries: [Entry], options: Options, style: Style, start: u64, mut ranks: [Rank]) {
+    let columns: bool = options.tree is .None && !options.long && (options.columns ?? style.terminal)
+    for j in 0..ranks.len() {
+        let i: u64 = j + start
+        let entry: Entry = entries[i]
+        let name: [u8] = entry.name(records)
+        let rank: Rank = Rank { index: i.to_u32() }
+        if columns { rank.width = style.entry_width(name) }
+        if options.directories_first && entry.kind != .Directory { rank.group = 1 }
+        if options.by_time {
+            // A later time gives a smaller number.
+            rank.major = ~(entry.modified.to_u64() ^ 1 << 63)
+            rank.minor = ~entry.modified_ns.to_u64()
+        } else {
+            let key: KeyReader = KeyReader {}
+            rank.major = key.next_word(name)
+            if rank.major & 255 != 0 { rank.minor = key.next_word(name) }
+        }
+        ranks[j] = rank
+    }
+}
+
+/// Puts `entries` in display order into `ranks`, which has the same length.
+pub fn rank_entries(records: [u8], entries: [Entry], options: Options, style: Style, mut ranks: [Rank]) needs { std.tasks.Tasks } {
+    if entries.len() <= RANK_BATCH {
+        fill_ranks(records, entries, options, style, 0, mut ranks)
+    } else {
+        std.tasks.par_for_chunks_mut(mut ranks, RANK_BATCH, { batch, slice =>
+            fill_ranks(records, entries, options, style, batch * RANK_BATCH, mut slice)
+        })
+    }
+    ranks.sort_unstable_by { a, b =>
+        if a.group != b.group { return a.group.cmp(b.group) }
+        if a.major != b.major { return a.major.cmp(b.major) }
+        if a.minor != b.minor { return a.minor.cmp(b.minor) }
+        compare_natural(entries[a.index.to_u64()].name(records), entries[b.index.to_u64()].name(records))
+    }
+    if options.reverse {
+        for i in 0..ranks.len() / 2 { ranks.swap(i, ranks.len() - 1 - i) }
+    }
+}

@@ -1,0 +1,178 @@
+/// The command line.
+namespace lsb
+
+pub const VERSION: str = "0.1.0"
+
+pub const USAGE: str = """
+      --help                           Print this message and exit
+      --version                        Print the version string
+
+    DISPLAY OPTIONS
+      -1, --oneline                    Print entries one per line
+      -a, --all                        Show files that start with a dot (ASCII 0x2E)
+      -A, --almost-all                 Like --all, but skips implicit "." and ".." directories
+      -C, --columns                    Print the output in columns
+          --color=WHEN                 When to use colors (always, auto, never)
+          --group-directories-first    Print all directories before printing regular files
+          --hyperlinks=WHEN            When to use OSC 8 hyperlinks (always, auto, never)
+          --icons=WHEN                 When to display icons (always, auto, never)
+      -l, --long                       Display extended file metadata
+      -r, --reverse                    Reverse the sort order
+          --summarize                  In trees, show a count for directories with
+                                       more than 32 entries (default on terminals)
+          --no-summarize               Show all tree entries
+      -t, --time                       Sort the entries by modification time, most recent first
+          --tree[=DEPTH]               Show a tree (DEPTH counts levels below the first)
+
+    """
+
+@derive(Copy, Eq)
+pub enum When {
+    Never
+    Auto
+    Always
+}
+
+@derive(Copy)
+pub struct Options {
+    all: bool = false
+    almost_all: bool = false
+    color: When = .Auto
+    /// Columns or one entry per line. If unset, the terminal decides.
+    columns: Option<bool> = .None
+    directories_first: bool = true
+    hyperlinks: When = .Auto
+    icons: When = .Auto
+    long: bool = false
+    reverse: bool = false
+    summarize: Option<bool> = .None
+    by_time: bool = false
+    /// The number of levels to show below the first one.
+    tree: Option<u64> = .None
+    /// The number of words that are paths.
+    operands: u64 = 0
+    /// Whether the word "--" was found. After it, each word is a path.
+    ended: bool = false
+}
+
+/// What a word of the command line is.
+@derive(Copy, Eq)
+pub enum Word {
+    Operand
+    Option
+    Help
+    Version
+}
+
+pub struct UsageError {
+    message: str
+}
+
+pub fn When.enabled(when: When, automatic: bool) -> bool {
+    match when {
+        .Never => false,
+        .Auto => automatic,
+        .Always => true,
+    }
+}
+
+/// The maximum number of entries to display in each directory of a tree.
+pub fn Options.tree_limit(options: Options, terminal: bool) -> u64 {
+    if options.tree is .Some(_) && (options.summarize ?? terminal) { 32 } else { std.u64.MAX }
+}
+
+/// Reports whether the entry `name` is in the listing.
+pub fn Options.selects(options: Options, name: [u8]) -> bool {
+    if name[0] != '.' { return true }
+    // The tree format shows the levels below each directory: "." and ".." have no end.
+    if name.len() == 1 || (name.len() == 2 && name[1] == '.') { return options.all && options.tree is .None }
+    options.all || options.almost_all
+}
+
+/// Applies the next word of the command line.
+pub fn Options.apply(mut options: Options, word: str) -> Word fails { UsageError } {
+    if options.ended || word.len() < 2 || word.byte(0) != '-' {
+        options.operands += 1
+        return .Operand
+    }
+    match word {
+        "--" => { options.ended = true },
+        "--help" => return .Help,
+        "--version" => return .Version,
+        "--no-summarize" => { options.summarize = .Some(false) },
+        _ => {
+            if word.starts_with("--") { parse_long(word[2..], mut options)? } else {
+                parse_flags(word[1..], mut options)?
+            }
+        },
+    }
+    .Option
+}
+
+priv fn parse_flags(flags: [u8], mut options: Options) fails { UsageError } {
+    for flag in flags {
+        match flag {
+            '1' => { options.columns = .Some(false) },
+            'A' => { options.almost_all = true },
+            'C' => { options.columns = .Some(true) },
+            'a' => { options.all = true },
+            // Sizes are always human-readable. Accept the flag for compatibility.
+            'h' => {},
+            'l' => { options.long = true },
+            'r' => { options.reverse = true },
+            't' => { options.by_time = true },
+            _ => {
+                let shown: str = std.text.from_utf8_lossy([flag])
+                fail UsageError { message: "invalid option: '-$shown'" }
+            },
+        }
+    }
+}
+
+priv fn parse_long(text: str, mut options: Options) fails { UsageError } {
+    let split: u64 = text.find("=") ?? text.len()
+    let name: str = text[..split]
+    let value: str = if split < text.len() { text[split + 1..] } else { "" }
+    match name {
+        "all" => { options.all = parse_bool(name, value)? },
+        "almost-all" => { options.almost_all = parse_bool(name, value)? },
+        "color" => { options.color = parse_when(name, value)? },
+        "columns" => { options.columns = .Some(parse_bool(name, value)?) },
+        "group-directories-first" => { options.directories_first = parse_bool(name, value)? },
+        "human-readable" => {},
+        "hyperlinks" => { options.hyperlinks = parse_when(name, value)? },
+        "icons" => { options.icons = parse_when(name, value)? },
+        "long" => { options.long = parse_bool(name, value)? },
+        "oneline" => { options.columns = .Some(!parse_bool(name, value)?) },
+        "reverse" => { options.reverse = parse_bool(name, value)? },
+        "summarize" => { options.summarize = .Some(parse_bool(name, value)?) },
+        "time" => { options.by_time = parse_bool(name, value)? },
+        "tree" => {
+            options.tree = .Some(
+                if value.is_empty() { std.u64.MAX } else { std.num.parse_u64(value) catch { _ => fail invalid_value(name, value) } }
+            )
+        },
+        _ => { fail UsageError { message: "invalid option: '--$name'" } },
+    }
+}
+
+priv fn parse_bool(name: str, value: str) -> bool fails { UsageError } {
+    match std.text.ascii_lower_str(value) {
+        "" | "true" | "1" => true,
+        "false" | "0" => false,
+        _ => fail invalid_value(name, value),
+    }
+}
+
+priv fn parse_when(name: str, value: str) -> When fails { UsageError } {
+    match value {
+        "never" => .Never,
+        "auto" => .Auto,
+        "always" => .Always,
+        _ => fail invalid_value(name, value),
+    }
+}
+
+priv fn invalid_value(name: str, value: str) -> UsageError {
+    UsageError { message: "invalid value for --$name: '$value'" }
+}

@@ -1,0 +1,178 @@
+/// The long format: one line for each entry, with its metadata in aligned columns.
+namespace lsb
+
+const DAY: i64 = 86400
+const YEAR: i64 = 365 * DAY
+/// The last second that `std.time.Timestamp` can hold.
+const TIMESTAMP_MAX: i64 = 9_223_372_036
+/// The first and the last second that print_time can show: 2 January of year 0, and the limit of
+/// `std.time.civil_from_days`.
+const TIME_MIN: i64 = -719527 * DAY
+const TIME_MAX: i64 = (std.time.CIVIL_MAX_DAY - 1) * DAY
+const UNITS: [str; 6] = ["-", "B", "KB", "MB", "GB", "TB"]
+
+@derive(Copy)
+struct Size {
+    whole: u64 = 0
+    /// The digit after the decimal point. Bytes do not have it.
+    tenth: u64 = 0
+    /// An index of UNITS. A size of unit 0 has no number.
+    unit: u64 = 0
+}
+
+@derive(Copy)
+struct Widths {
+    user: u64 = 1
+    group: u64 = 1
+    size: u64 = 0
+    unit: u64 = 0
+}
+
+/// The number of seconds that local time is ahead of UTC at `seconds`.
+@derive(Copy)
+struct Offset {
+    seconds: i64
+    ahead: i64
+}
+
+@inline(never)
+pub fn print_long(listing: Listing, style: Style, mut out: Output)
+    needs { AccountNames, FileCalls, std.sys.Clock, std.sys.Stdio }
+{
+    let users: Accounts = Accounts {}
+    let groups: Accounts = Accounts {}
+    let widths: Widths = Widths {}
+    for entry in listing.entries {
+        let size: Size = Size.of(entry)
+        widths.size = std.num.max(widths.size, size.width())
+        widths.unit = std.num.max(widths.unit, UNITS[size.unit].len())
+        if entry.error != 0 { continue }
+        widths.user = std.num.max(widths.user, users.name(entry.uid, { id => AccountNames.user(id) }).len())
+        widths.group = std.num.max(widths.group, groups.name(entry.gid, { id => AccountNames.group(id) }).len())
+    }
+    let now: i64 = std.sys.Clock.wall().ns.div_floor(1_000_000_000)
+    let offset: Offset = Offset.at(now)
+    for rank in listing.ranks {
+        let entry: Entry = listing.entry(rank)
+        print_mode(entry, mut out)
+        if entry.error != 0 {
+            print_left("?", widths.user, mut out)
+            print_left("?", widths.group, mut out)
+        } else {
+            print_left(users.name(entry.uid, { id => AccountNames.user(id) }), widths.user, mut out)
+            print_left(groups.name(entry.gid, { id => AccountNames.group(id) }), widths.group, mut out)
+        }
+        let size: Size = Size.of(entry)
+        out.push_spaces(widths.size - size.width())
+        size.print(mut out)
+        print_left(UNITS[size.unit], widths.unit, mut out)
+        // Many entries have the time of the entry before them.
+        if entry.modified != offset.seconds { offset = Offset.at(entry.modified) }
+        print_time(entry, offset.ahead, now, mut out)
+        style.print_entry(listing, entry, mut out)
+        if entry.kind == .Symlink && entry.error == 0 { print_target(listing, entry, style, mut out) }
+        out.push_byte('\n')
+    }
+}
+
+/// The rule for the last second of a timestamp applies to later times. If the time zone is not
+/// valid, local time is UTC.
+priv fn Offset.at(seconds: i64) -> Offset needs { std.sys.Clock } {
+    let held: i64 = std.num.max(-TIMESTAMP_MAX, std.num.min(seconds, TIMESTAMP_MAX))
+    let ahead: i64 = std.sys.Clock.zone_offset(std.time.Timestamp { ns: held * 1_000_000_000 }) catch { std.sys.IoError { .. } => 0 }
+    Offset { seconds, ahead }
+}
+
+/// Prints the type and the permissions, then one space.
+priv fn print_mode(entry: Entry, mut out: Output) needs { std.sys.Stdio } {
+    let text: [u8; 11] = b"-rwxrwxrwx "
+    text[0] = match entry.kind {
+        .Block => 'b',
+        .Character => 'c',
+        .Directory => 'd',
+        .Fifo => 'p',
+        .Symlink => 'l',
+        .Socket => 's',
+        .File => '-',
+        .Unknown => '?',
+    }
+    for i in 0..9 {
+        let set: bool = entry.mode >> (8 - i.to_u16()) & 1 != 0
+        if entry.error != 0 { text[i + 1] = '?' } else if !set { text[i + 1] = '-' }
+    }
+    out.push(text)
+}
+
+/// Prints `text`, the spaces that fill `width`, and one space.
+priv fn print_left(text: str, width: u64, mut out: Output) needs { std.sys.Stdio } {
+    out.push(text)
+    out.push_spaces(width - text.len() + 1)
+}
+
+/// Rounds to one decimal.
+pub fn Size.of(entry: Entry) -> Size {
+    if entry.kind == .Directory || entry.error != 0 { return Size {} }
+    if entry.size < 1024 { return Size { whole: entry.size, unit: 1 } }
+    let unit: u64 = 2
+    while unit < 5 && entry.size >> (unit * 10) != 0 { unit += 1 }
+    let shift: u64 = unit * 10 - 10
+    let whole: u64 = entry.size >> shift
+    let rest: u64 = entry.size - (whole << shift)
+    let tenths: u64 = whole * 10 + (rest * 10 + (1 << (shift - 1)) >> shift)
+    Size { whole: tenths / 10, tenth: tenths % 10, unit }
+}
+
+pub fn Size.width(size: Size) -> u64 {
+    if size.unit == 0 { return 0 }
+    let width: u64 = if size.unit == 1 { 1 } else { 3 }
+    let rest: u64 = size.whole / 10
+    while rest > 0 {
+        width += 1
+        rest /= 10
+    }
+    width
+}
+
+/// Prints the number, then one space.
+pub fn Size.print(size: Size, mut out: Output) needs { std.sys.Stdio } {
+    if size.unit > 0 { out.push_number(size.whole, 0) }
+    if size.unit > 1 {
+        out.push_byte('.')
+        out.push_byte('0' + size.tenth.to_u8())
+    }
+    out.push_byte(' ')
+}
+
+/// Prints the date, the time of day, and one space. `ahead` is the offset of local time from UTC.
+/// If the time is not in the year before or after `now`, the year is in place of the time of day.
+pub fn print_time(entry: Entry, ahead: i64, now: i64, mut out: Output) needs { std.sys.Stdio } {
+    let seconds: i64 = entry.modified
+    if entry.error != 0 || seconds < TIME_MIN || seconds > TIME_MAX {
+        out.push("           ? ")
+        return
+    }
+    let local: i64 = seconds + ahead
+    let date: std.time.Date = std.time.civil_from_days(local.div_floor(DAY))
+    out.push_number(date.day.to_u64(), 2)
+    out.push_byte(' ')
+    out.push(std.time.month_short(date.month))
+    out.push_byte(' ')
+    if seconds > now - YEAR && seconds < now + YEAR {
+        let minute: u64 = (local.rem_floor(DAY) / 60).to_u64()
+        out.push_number(minute / 60, 2)
+        out.push_byte(':')
+        out.push_byte('0' + (minute % 60 / 10).to_u8())
+        out.push_byte('0' + (minute % 10).to_u8())
+    } else {
+        out.push_number(date.year.to_u64(), 5)
+    }
+    out.push_byte(' ')
+}
+
+@inline(never)
+priv fn print_target(listing: Listing, entry: Entry, style: Style, mut out: Output) needs { FileCalls, std.sys.Stdio } {
+    let buffer: [u8; 4096] = [0; 4096]
+    out.push(" -> ")
+    let target: [u8] = read_link(listing.dir, listing.records[entry.name_at.to_u64()..], mut buffer) ?? b"?"
+    style.print_name(target, if entry.target_missing { RED } else { CYAN }, listing.location, mut out)
+}

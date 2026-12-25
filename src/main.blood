@@ -1,0 +1,85 @@
+/// Lists directories.
+namespace lsb
+
+const STDOUT: i32 = 1
+
+layer System = { std.sys.SystemStdio, std.sys.SystemEnv, std.sys.Clock.Live, std.os.Libc, std.os.FdAtSys, FileCalls, std.tasks.PoolTasks }
+
+// Both entry points flush output in status_of. Returning through the runtime allocates a heap at exit.
+pub fn main() {
+    let status: u8 = provide { System, AccountLibrary, std.Unsafe } {
+        provide { SystemAccountNames } { status_of("lsb", Options {}) }
+    }
+    provide { std.sys.ProcSys } { std.sys.ProcSys._exit(status.to_i32()) }
+}
+
+pub fn lsb.tree.main() {
+    let status: u8 = provide { System, NoAccountNames } {
+        status_of("tree", Options { tree: .Some(std.u64.MAX) })
+    }
+    provide { std.sys.ProcSys } { std.sys.ProcSys._exit(status.to_i32()) }
+}
+
+/// Runs the program and returns its exit status.
+priv fn status_of(move name: str, defaults: Options) -> u8
+    needs { std.os.Libc, std.os.FdAtSys, FileCalls, AccountNames, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Stdio }
+{
+    let out: Output = Output { program: move name }
+    if (try run(defaults, mut out)) is .Err(UsageError { message }) {
+        std.sys.Stdio.eprintln("${out.program}: $message\nTry '${out.program} --help'.")
+        return 1
+    }
+    out.flush()
+    if out.error is .Some(error) {
+        std.sys.Stdio.eprintln("${out.program}: cannot write the output: ${error.kind.message()}")
+        return 1
+    }
+    if out.complete { 0 } else { 1 }
+}
+
+priv fn run(defaults: Options, mut out: Output)
+    needs { std.os.Libc, std.os.FdAtSys, FileCalls, AccountNames, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Stdio }
+    fails { UsageError }
+{
+    let options: Options = defaults
+    let index: u64 = 0
+    while std.sys.Env.arg(index) is .Some(word) {
+        match options.apply(word)? {
+            .Help => {
+                out.push("Usage:\n  ${out.program} [options] [path...]\n\n")
+                if defaults.tree is .Some(_) { out.push("  Equivalent to lsb --tree. The tree format overrides -1, -C and -l.\n\n") }
+                out.push(USAGE)
+                return
+            },
+            .Version => {
+                out.push("${out.program} $VERSION\n")
+                return
+            },
+            .Operand | .Option => {},
+        }
+        index += 1
+    }
+    let window: Option<std.sys.Winsize> = (try std.os.term_winsize(STDOUT)).ok()
+    let term: str = ""
+    let locale: str = ""
+    if window is .Some(_) || options.tree is .Some(_) {
+        term = std.sys.Env.var("TERM") ?? ""
+        for key in ["LC_ALL", "LC_CTYPE", "LANG"] {
+            if std.sys.Env.var_non_empty(key) is .Some(value) { locale = value; break }
+        }
+    }
+    let style: Style = Style.for_output(options, window, term, locale)
+    if options.operands == 0 { list_path(b".", options, style, mut out) }
+    // The options can come after the paths, so the paths need a second pass.
+    let second: Options = Options {}
+    for i in 0..index {
+        let word: str = std.sys.Env.arg(i) ?? ""
+        if second.apply(word)? != .Operand { continue }
+        // The text of a word that is not UTF-8 has replacement characters.
+        if !std.text.is_ascii(word) && word.contains("\u{fffd}") && std.sys.Env.arg_bytes(i) is .Some(bytes) {
+            list_path(bytes.view_range(0, bytes.len()), options, style, mut out)
+        } else {
+            list_path(word, options, style, mut out)
+        }
+    }
+}

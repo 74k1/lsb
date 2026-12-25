@@ -1,0 +1,39 @@
+namespace lsb
+
+priv fn ranks_of(widths: Vec<u16>) -> Vec<Rank> {
+    let ranks: Vec<Rank> = []
+    for width in widths { ranks.push(Rank { index: ranks.len().to_u32(), width }) }
+    ranks
+}
+
+test "the grid has the most columns that fit" {
+    let ranks: Vec<Rank> = ranks_of([3, 3, 3, 3, 3])
+    let wide: Grid = Grid.fit(ranks, 23)
+    assert wide.columns == 5 && wide.rows == 1
+    let narrow: Grid = Grid.fit(ranks, 22)
+    assert narrow.columns == 4 && narrow.rows == 2 && narrow.full == 1
+}
+
+test "a name that is wider than the line gives one column" {
+    let grid: Grid = Grid.fit(ranks_of([200, 1, 1]), 80)
+    assert grid.columns == 1 && grid.rows == 3
+}
+
+test "each entry has one position, and each line fits" (seed: u64, mut t: std.Tape) {
+    let widths: Vec<u16> = []
+    for _ in 0..t.pick(60) + 1 { widths.push((t.pick(30) + 1).to_u16()) }
+    let ranks: Vec<Rank> = ranks_of(widths)
+    let grid: Grid = Grid.fit(ranks, 80)
+    let next: u64 = 0
+    let line: u64 = (grid.columns - 1) * GAP
+    for column in 0..grid.columns {
+        line += grid.widths[column].to_u64()
+        for row in 0..grid.height_of(column) {
+            assert grid.index_of(row, column) == next
+            assert ranks[next].width <= grid.widths[column]
+            next += 1
+        }
+    }
+    assert next == ranks.len()
+    assert line <= 80
+}

@@ -1,0 +1,170 @@
+/// Reads the records of a directory and the metadata of its entries.
+///
+/// The metadata comes from statx(2), on worker threads if there are many entries. It does not come
+/// from io_uring: the kernel gives each statx request of a ring to a kernel thread, which is slower.
+namespace lsb
+
+/// The number of entries that a worker takes at a time. A smaller directory starts no thread.
+const BATCH: u64 = 256
+const READ_BYTES: u64 = 65536
+/// The size of the largest record.
+const RECORD_MAX: u64 = 280
+/// The offsets of the fields in a record.
+const RECORD_LENGTH: u64 = 16
+const RECORD_TYPE: u64 = 18
+const RECORD_NAME: u64 = 19
+const AT_NO_AUTOMOUNT: i32 = 0x800
+/// Type, mode, user, group, modification time and size.
+const METADATA_MASK: u32 = 0x25b
+
+/// Each path must have a NUL at its end.
+pub shareable extern service FileCalls {
+    fn openat(dir: i32, @ptr path: [u8], flags: i32) -> i32 fails { std.os.Errno } = "openat";
+    fn readlinkat(dir: i32, @ptr path: [u8], mut buffer: [u8]) -> i64 fails { std.os.Errno } = "readlinkat";
+    fn statx(dir: i32, @ptr path: [u8], flags: i32, mask: u32, mut status: std.os.StatxBuf) -> i32 fails { std.os.Errno } = "statx";
+}
+
+@derive(Copy)
+pub struct Filled {
+    length: u64
+    /// Whether the directory has no more records.
+    ended: bool
+}
+
+/// Reads records until `buffer` has no space for one more.
+pub fn read_records(dir: i32, mut buffer: [u8]) -> Filled needs { std.os.FdAtSys } fails { std.os.Errno } {
+    let length: u64 = 0
+    while buffer.len() - length >= RECORD_MAX {
+        let count: i64 = std.os.getdents64(dir, mut buffer[length..])?
+        if count == 0 { return Filled { length, ended: true } }
+        length += count.to_u64()
+    }
+    Filled { length, ended: false }
+}
+
+pub enum Directory {
+    Entries(std.bytes.Bytes, Vec<Entry>)
+    Summary(u64)
+}
+
+/// Reads the directory, including the records already read into `start`.
+pub fn read_directory(dir: i32, start: [u8], options: Options, limit: u64) -> Directory needs { std.os.FdAtSys } fails { std.os.Errno } {
+    // The tree keeps one buffer per open directory. Start small unless a first read already filled the stack buffer.
+    let records: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if start.is_empty() { 1024 } else { READ_BYTES * 2 })
+    records.push_bytes(start)
+    let at: u64 = 0
+    let count: u64 = 0
+    loop {
+        let length: u64 = records.len()
+        let end: u64 = length + std.num.min(records.cap(), READ_BYTES)
+        records.resize(end, 0)
+        let filled: Filled = read_records(dir, mut records.slice_mut(length, end))?
+        records.truncate(length + filled.length)
+        while at < records.len() {
+            let record: u64 = at
+            at += record_size(records, record)
+            // Only names that start with a dot can be excluded.
+            let name: u64 = record + RECORD_NAME
+            if records.byte(name) != '.' || options.selects(records.view_of()[name..name_end(records, record, at)]) { count += 1 }
+        }
+        if filled.ended { break }
+        // Once the directory will be summarized, count the rest in the same buffer.
+        if count > limit {
+            records.clear()
+            records.reserve(READ_BYTES)
+            at = 0
+        }
+    }
+    if count > limit { return .Summary(count) }
+    let entries: Vec<Entry> = Vec.filled(count, Entry {})
+    let _ = decode_entries(records, options, mut entries)
+    .Entries(move records, move entries)
+}
+
+priv fn record_size(records: [u8], start: u64) -> u64 {
+    records[start + RECORD_LENGTH].to_u64() | records[start + RECORD_LENGTH + 1].to_u64() << 8
+}
+
+priv fn name_end(records: [u8], start: u64, after: u64) -> u64 {
+    // The size of a record is a multiple of 8, so the NUL after the name is in the last 8 bytes.
+    let end: u64 = std.num.max(start + RECORD_NAME, after - 8)
+    while records[end] != 0 { end += 1 }
+    end
+}
+
+/// Returns the next entry that `options` selects, and moves `at` after its record.
+priv fn next_entry(records: [u8], options: Options, mut at: u64) -> Option<Entry> {
+    while at < records.len() {
+        let start: u64 = at
+        at += record_size(records, start)
+        let end: u64 = name_end(records, start, at)
+        let name_at: u64 = start + RECORD_NAME
+        if options.selects(records[name_at..end]) {
+            return .Some(Entry { name_at: name_at.to_u32(), name_len: (end - name_at).to_u16(), kind: Kind.from_code(records[start + RECORD_TYPE].to_u16()) })
+        }
+    }
+    .None
+}
+
+/// Fills `entries` until it is full or `records` ends. Returns the number of entries.
+pub fn decode_entries(records: [u8], options: Options, mut entries: [Entry]) -> u64 {
+    let at: u64 = 0
+    let count: u64 = 0
+    while count < entries.len() && next_entry(records, options, mut at) is .Some(entry) {
+        entries[count] = entry
+        count += 1
+    }
+    count
+}
+
+/// Reads the metadata, and returns the number of entries that remain at the start of `entries`.
+pub fn read_metadata(dir: i32, records: [u8], mut entries: [Entry]) -> u64 needs { FileCalls, std.tasks.Tasks } {
+    if entries.len() <= BATCH {
+        read_batch(dir, records, mut entries)
+    } else {
+        std.tasks.par_for_chunks_mut(mut entries, BATCH, { _, batch => read_batch(dir, records, mut batch) })
+    }
+    // An entry can go away after its name was read.
+    let count: u64 = 0
+    for i in 0..entries.len() {
+        if entries[i].error.to_i32() == std.os.ENOENT { continue }
+        entries[count] = entries[i]
+        count += 1
+    }
+    count
+}
+
+priv fn read_batch(dir: i32, records: [u8], mut entries: [Entry]) needs { FileCalls } {
+    for entry in mut entries {
+        match try read_entry(dir, records, entry) {
+            .Ok(found) => { entry = found },
+            .Err(error) => { entry.error = error.code.to_u16() },
+        }
+    }
+}
+
+/// A symbolic link gets the metadata of its target, or its own metadata if it leads nowhere.
+priv fn read_entry(dir: i32, records: [u8], found: Entry) -> Entry needs { FileCalls } fails { std.os.Errno } {
+    let entry: Entry = found
+    if entry.kind != .Symlink {
+        read_status(dir, records, std.os.AT_SYMLINK_NOFOLLOW, mut entry)?
+        entry.kind = Kind.from_code(entry.mode >> 12)
+        if entry.kind != .Symlink { return entry }
+    }
+    if (try read_status(dir, records, 0, mut entry)) is .Err(_) {
+        entry.target_missing = true
+        read_status(dir, records, std.os.AT_SYMLINK_NOFOLLOW, mut entry)?
+    }
+    entry
+}
+
+priv fn read_status(dir: i32, records: [u8], flags: i32, mut entry: Entry) needs { FileCalls } fails { std.os.Errno } {
+    let status: std.os.StatxBuf = std.os.zero_statx()
+    let _ = FileCalls.statx(dir, records[entry.name_at.to_u64()..], flags | AT_NO_AUTOMOUNT, METADATA_MASK, mut status)?
+    entry.mode = status.mode
+    entry.uid = status.uid
+    entry.gid = status.gid
+    entry.size = status.size
+    entry.modified = status.mtime_sec
+    entry.modified_ns = status.mtime_nsec
+}

@@ -1,0 +1,62 @@
+/// One entry of a directory.
+namespace lsb
+
+/// The file types of getdents64(2).
+@derive(Copy, Eq)
+pub enum Kind {
+    Unknown
+    Fifo
+    Character
+    Directory
+    Block
+    File
+    Symlink
+    Socket
+}
+
+/// The fields leave no padding, so the compiler clears an array of entries in one operation.
+@derive(Copy)
+pub struct Entry {
+    /// The position of the name in the records of the listing.
+    name_at: u32 = 0
+    name_len: u16 = 0
+    kind: Kind = .Unknown
+    /// The errno of the metadata read. If it is not 0, the fields below are not valid.
+    error: u16 = 0
+    mode: u16 = 0
+    uid: u32 = 0
+    gid: u32 = 0
+    size: u64 = 0
+    modified: i64 = 0
+    modified_ns: u32 = 0
+    /// Whether the entry is a symbolic link that leads nowhere.
+    target_missing: bool = false
+}
+
+/// `code` is a `d_type`, or the type bits of an `st_mode` shifted right by 12.
+pub fn Kind.from_code(code: u16) -> Kind {
+    match code {
+        1 => .Fifo,
+        2 => .Character,
+        4 => .Directory,
+        6 => .Block,
+        8 => .File,
+        10 => .Symlink,
+        12 => .Socket,
+        _ => .Unknown,
+    }
+}
+
+pub fn Entry.name(entry: Entry, records: [u8]) -> [u8] {
+    let start: u64 = entry.name_at.to_u64()
+    records[start..start + entry.name_len.to_u64()]
+}
+
+pub fn Entry.is_executable(entry: Entry) -> bool {
+    entry.mode & 0x49 != 0
+}
+
+/// The metadata of a symbolic link is the metadata of its target.
+pub fn Entry.leads_to_directory(entry: Entry) -> bool {
+    Kind.from_code(entry.mode >> 12) == .Directory
+}

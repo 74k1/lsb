@@ -1,0 +1,55 @@
+namespace lsb
+
+priv fn parse(words: Vec<str>) -> Options fails { UsageError } {
+    let options: Options = Options {}
+    for word in words { let _ = options.apply(word)? }
+    options
+}
+
+priv fn message_of(words: Vec<str>) -> str {
+    match try parse(words) {
+        .Ok(_) => "",
+        .Err(UsageError { message }) => message,
+    }
+}
+
+test "one word can have many flags" {
+    let options: Options = parse(["-larth"])?
+    assert options.long && options.all && options.reverse && options.by_time
+    assert options.operands == 0
+}
+
+test "the last of two contrary options applies" {
+    assert parse(["-C", "-1"])?.columns == .Some(false)
+    assert parse(["--oneline", "--columns"])?.columns == .Some(true)
+    assert !parse(["--all", "--all=false"])?.all
+    assert parse(["--summarize", "--no-summarize"])?.summarize == .Some(false)
+    assert parse(["--no-summarize", "--summarize"])?.summarize == .Some(true)
+}
+
+test "options and paths can come in any order" {
+    let options: Options = parse(["a", "-l", "-", "--", "-r"])?
+    assert options.long && !options.reverse
+    assert options.operands == 3
+}
+
+test "the tree depth has no limit unless a value is set" {
+    assert parse(["--tree"])?.tree == .Some(std.u64.MAX)
+    assert parse(["--tree=2"])?.tree == .Some(2)
+    assert parse([])?.tree is .None
+}
+
+test "a word that is not valid gives a message" {
+    assert message_of(["-lx"]) == "invalid option: '-x'"
+    assert message_of(["--nope=1"]) == "invalid option: '--nope'"
+    assert message_of(["--color=blue"]) == "invalid value for --color: 'blue'"
+    assert message_of(["--tree=-1"]) == "invalid value for --tree: '-1'"
+    assert message_of(["--long=2"]) == "invalid value for --long: '2'"
+}
+
+test "-a shows the two implicit directories, -A and --tree do not" {
+    assert parse(["-a"])?.selects(b".") && parse(["-a"])?.selects(b"..") && parse(["-a"])?.selects(b".git")
+    assert !parse(["-A"])?.selects(b"..") && parse(["-A"])?.selects(b".git") && parse(["-A"])?.selects(b"...")
+    assert !parse(["-a", "--tree"])?.selects(b"..") && parse(["-a", "--tree"])?.selects(b".git")
+    assert !parse([])?.selects(b".git") && parse([])?.selects(b"git")
+}

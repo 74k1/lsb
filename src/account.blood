@@ -1,0 +1,65 @@
+/// The names of users and groups.
+namespace lsb
+
+/// The account database of the system.
+pub service AccountNames {
+    fn user(uid: u32) -> Option<str>;
+    fn group(gid: u32) -> Option<str>;
+}
+
+/// The tree has no owner or group column. It needs no access to the account database.
+layer NoAccountNames: AccountNames {
+    fn user(uid: u32) -> Option<str> { .None }
+    fn group(gid: u32) -> Option<str> { .None }
+}
+
+/// The first field of `struct passwd` and of `struct group` is a pointer to the name.
+extern service AccountLibrary {
+    fn getpwuid(uid: u32) -> Option<std.ffi.Ptr<std.ffi.Ptr<u8>>> = "getpwuid";
+    fn getgrgid(gid: u32) -> Option<std.ffi.Ptr<std.ffi.Ptr<u8>>> = "getgrgid";
+}
+
+pub layer SystemAccountNames: AccountNames needs { AccountLibrary, std.Unsafe } {
+    fn user(uid: u32) -> Option<str> {
+        name_of(AccountLibrary.getpwuid(uid))
+    }
+
+    fn group(gid: u32) -> Option<str> {
+        name_of(AccountLibrary.getgrgid(gid))
+    }
+}
+
+/// A name has less than 256 bytes (LOGIN_NAME_MAX).
+priv fn name_of(record: Option<std.ffi.Ptr<std.ffi.Ptr<u8>>>) -> Option<str> needs { std.Unsafe } {
+    let first: std.ffi.Ptr<u8> = (record?).read()
+    let name: [u8; 256] = [0; 256]
+    let length: u64 = 0
+    while length < name.len() && first.read_at(length) != 0 {
+        name[length] = first.read_at(length)
+        length += 1
+    }
+    .Some(std.text.from_utf8_lossy(name[..length]))
+}
+
+struct Account {
+    id: u32 = 0
+    name: str = ""
+}
+
+/// The last names that were found. Most listings have few accounts.
+pub struct Accounts {
+    slots: [Account; 8] = [Account {}, Account {}, Account {}, Account {}, Account {}, Account {}, Account {}, Account {}]
+    /// The slot for the next name.
+    next: u64 = 0
+}
+
+/// Returns the name of the account `id` from `find`, or the number if the account has no name.
+pub fn Accounts.name(mut known: Accounts, id: u32, find: |u32| -> Option<str>) -> view str from { known } {
+    for i in 0..known.slots.len() {
+        if known.slots[i].id == id && known.slots[i].name != "" { return known.slots[i].name }
+    }
+    let slot: u64 = known.next
+    known.next = (slot + 1) % known.slots.len()
+    known.slots[slot] = Account { id, name: find(id) ?? "$id" }
+    known.slots[slot].name
+}

@@ -1,0 +1,81 @@
+/// Natural order: "file2" comes before "file10". Case and white space do not count.
+namespace lsb
+
+/// Ends a run of digits that starts with 0. It is less than each byte that a name can have.
+const FRACTION_END: u8 = 1
+
+/// Reads the natural key of a name. The byte order of two keys is the natural order of the names.
+///
+/// A run of digits that starts with 0 is a fraction: its digits compare from the left. Any other
+/// run is a number: a longer run is larger, so the length goes before the digits. The length code
+/// has the byte values of the digits 1 to 9, thus a run keeps its position relative to letters.
+@derive(Copy)
+pub struct KeyReader {
+    /// The position in the name.
+    at: u64 = 0
+    /// The end of the last run of digits.
+    run_end: u64 = 0
+    /// The part of the length that is not yet in the key.
+    length: u64 = 0
+    fraction: bool = false
+}
+
+/// Returns the next byte of the key, or 0 at its end.
+@inline
+pub fn KeyReader.next(mut reader: KeyReader, name: [u8]) -> u8 {
+    loop {
+        if reader.length > 8 {
+            reader.length -= 8
+            return '9'
+        }
+        if reader.length > 0 {
+            let code: u8 = '0' + reader.length.to_u8()
+            reader.length = 0
+            return code
+        }
+        if reader.fraction && reader.at == reader.run_end {
+            reader.fraction = false
+            return FRACTION_END
+        }
+        if reader.at >= name.len() { return 0 }
+        let byte: u8 = name[reader.at]
+        if std.text.is_ascii_digit(byte) && reader.at >= reader.run_end {
+            reader.run_end = reader.at + 1
+            while reader.run_end < name.len() && std.text.is_ascii_digit(name[reader.run_end]) { reader.run_end += 1 }
+            reader.fraction = byte == '0'
+            if !reader.fraction {
+                reader.length = reader.run_end - reader.at
+                continue
+            }
+        }
+        reader.at += 1
+        if !std.text.is_ascii_space(byte) { return std.text.ascii_upper(byte) }
+    }
+}
+
+/// Returns the next 8 bytes of the key, the first byte most significant.
+@inline
+pub fn KeyReader.next_word(mut reader: KeyReader, name: [u8]) -> u64 {
+    let word: u64 = 0
+    for i in 0..8 {
+        let byte: u8 = reader.next(name)
+        if byte == 0 { return word }
+        word |= byte.to_u64() << (56 - i * 8)
+    }
+    word
+}
+
+/// Names that differ only in case or white space compare by their bytes.
+pub fn compare_natural(left: [u8], right: [u8]) -> Ordering {
+    // The keys are equal up to the first difference, or up to the run of digits that contains it.
+    let same: u64 = std.bytes.common_prefix_len(left, right)
+    while same > 0 && std.text.is_ascii_digit(left[same - 1]) { same -= 1 }
+    let a: KeyReader = KeyReader { at: same }
+    let b: KeyReader = KeyReader { at: same }
+    loop {
+        let x: u8 = a.next(left)
+        let y: u8 = b.next(right)
+        if x != y { return x.cmp(y) }
+        if x == 0 { return std.bytes.cmp(left, right) }
+    }
+}

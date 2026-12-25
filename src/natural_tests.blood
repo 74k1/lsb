@@ -1,0 +1,64 @@
+namespace lsb
+
+priv fn sorted(move names: Vec<str>) -> Vec<str> {
+    names.sort_by { a, b => compare_natural(a, b) }
+    names
+}
+
+test "a number compares by its value" {
+    assert compare_natural("a_1", "a_10") == .Less
+    assert compare_natural("a_1", "a_1") == .Equal
+    assert compare_natural("a_10", "a_1") == .Greater
+    assert sorted(["item_30", "item_15", "item_3", "item_2", "item_10"]) == ["item_2", "item_3", "item_10", "item_15", "item_30"]
+}
+
+test "a number can have more digits than an integer type" {
+    assert compare_natural("99999999999999999999999", "100000000000000000000000") == .Less
+    assert compare_natural("99999999999999999999998", "99999999999999999999999") == .Less
+}
+
+test "digits after a zero compare as a fraction" {
+    assert sorted(["item100", "item999", "item001", "item010", "item000"]) == ["item000", "item001", "item010", "item100", "item999"]
+    assert sorted(["Fractional release numbers", "1.011.02", "1.010.12", "1.009.02", "1.009.20", "1.009.10", "1.002.08", "1.002.03", "1.002.01"])
+        == ["1.002.01", "1.002.03", "1.002.08", "1.009.02", "1.009.10", "1.009.20", "1.010.12", "1.011.02", "Fractional release numbers"]
+}
+
+test "dates sort by year, month and day" {
+    assert sorted(["2000-1-10", "2000-1-2", "1999-12-25", "2000-3-23", "1999-3-3"]) == ["1999-3-3", "1999-12-25", "2000-1-2", "2000-1-10", "2000-3-23"]
+}
+
+test "case and white space do not count" {
+    assert sorted([
+        "fred", "pic2", "pic100a", "pic120", "pic121", "jane", "tom", "pic02a", "pic3", "pic4", "1-20", "pic100", "pic02000", "10-20", "1-02",
+        "1-2", "x2-y7", "x8-y8", "x2-y08", "x2-g8", "pic01", "pic02", "pic 6", "pic   7", "pic 5", "pic05", "pic 5 ", "pic 5 something", "pic 4 else",
+    ]) == [
+        "1-02", "1-2", "1-20", "10-20", "fred", "jane", "pic01", "pic02", "pic02a", "pic02000", "pic05", "pic2", "pic3", "pic4", "pic 4 else",
+        "pic 5", "pic 5 ", "pic 5 something", "pic 6", "pic   7", "pic100", "pic100a", "pic120", "pic121", "tom", "x2-g8", "x2-y08", "x2-y7", "x8-y8",
+    ]
+    assert compare_natural("Makefile", "main.c") == .Greater
+    assert compare_natural("README", "readme") == .Less
+}
+
+priv fn random_name(mut t: std.Tape) -> std.bytes.Bytes {
+    let alphabet: [u8] = b"0019aB _"
+    let name: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24)
+    for _ in 0..t.pick(24) { name.push_byte(alphabet[t.pick(alphabet.len())]) }
+    name
+}
+
+test "the order is total, and the key words agree with it" (seed: u64, mut t: std.Tape) {
+    for _ in 0..40 {
+        let a: std.bytes.Bytes = random_name(mut t)
+        let b: std.bytes.Bytes = random_name(mut t)
+        let c: std.bytes.Bytes = random_name(mut t)
+        let order: Ordering = compare_natural(a, b)
+        assert compare_natural(b, a) == order.reverse()
+        assert (order == .Equal) == std.bytes.eq(a, b)
+        if order == .Less && compare_natural(b, c) == .Less { assert compare_natural(a, c) == .Less }
+        let left: KeyReader = KeyReader {}
+        let right: KeyReader = KeyReader {}
+        let words: Ordering = left.next_word(a).cmp(right.next_word(b))
+        if words == .Equal { words = left.next_word(a).cmp(right.next_word(b)) }
+        assert words == .Equal || words == order
+    }
+}

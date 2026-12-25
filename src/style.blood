@@ -1,0 +1,130 @@
+/// The icon, the colors, the hyperlink and the text of an entry name.
+namespace lsb
+
+pub const BOLD: str = "\x1b[1m"
+pub const RED: str = "\x1b[31m"
+pub const GREEN: str = "\x1b[32m"
+pub const YELLOW: str = "\x1b[33m"
+pub const BLUE: str = "\x1b[34m"
+pub const PURPLE: str = "\x1b[35m"
+pub const CYAN: str = "\x1b[36m"
+pub const WHITE: str = "\x1b[37m"
+pub const GRAY: str = "\x1b[90m"
+pub const RESET: str = "\x1b[m"
+const ICON_WIDTH: u16 = 2
+const DEFAULT_WIDTH: u64 = 80
+
+@derive(Copy)
+pub struct Style {
+    /// The output is a terminal: do not send control characters from a name to it.
+    terminal: bool
+    ascii: bool = false
+    color: bool
+    hyperlinks: bool
+    icons: bool
+    /// The number of terminal cells in a line.
+    line_width: u64
+}
+
+pub fn Style.for_output(options: Options, window: Option<std.sys.Winsize>, term: str, locale: str) -> Style {
+    let terminal: bool = window is .Some(_)
+    let width: u64 = if window is .Some(size) { size.cols.to_u64() } else { 0 }
+    let basic: bool = match term {
+        "" => terminal,
+        "dumb" | "unknown" | "vt100" | "vt102" | "vt220" => true,
+        _ => false,
+    }
+    let ascii: bool = basic || !uses_utf8(locale)
+    let rich: bool = terminal && !ascii && term != "linux"
+    Style {
+        terminal,
+        ascii,
+        color: options.color.enabled(terminal && !basic),
+        hyperlinks: options.hyperlinks.enabled(rich),
+        icons: options.icons.enabled(rich),
+        line_width: if width == 0 { DEFAULT_WIDTH } else { width },
+    }
+}
+
+priv fn uses_utf8(locale: str) -> bool {
+    if locale.len() == 0 { return false }
+    let start: u64 = if (try locale.find(".")) is .Ok(dot) { dot + 1 } else { 0 }
+    let end: u64 = locale.find("@") ?? locale.len()
+    if start >= end { return false }
+    let encoding: str = locale[start..end]
+    std.text.eq_ignore_ascii_case(encoding, "UTF-8") || std.text.eq_ignore_ascii_case(encoding, "UTF8")
+}
+
+pub fn Style.print_icon(style: Style, icon: Icon, mut out: Output) needs { std.sys.Stdio } {
+    if style.color { out.push(icon.color) }
+    out.push(icon.glyph)
+    if style.color { out.push(RESET) }
+    out.push_byte(' ')
+}
+
+/// Prints the icon and the name of `entry`.
+pub fn Style.print_entry(style: Style, listing: Listing, entry: Entry, mut out: Output) needs { std.sys.Stdio } {
+    let name: [u8] = entry.name(listing.records)
+    if !style.color && !style.icons && listing.location is .None { style.print_text(name, mut out); return }
+    if style.icons { style.print_icon(Icon.of(entry, name), mut out) }
+    let color: str = match entry.kind {
+        .Directory => BLUE,
+        .Symlink => PURPLE,
+        _ => if entry.is_executable() { GREEN } else { "" },
+    }
+    style.print_name(name, color, listing.location, mut out)
+}
+
+/// Prints `path` with a hyperlink. `path` is relative to `location` unless it starts with a slash.
+pub fn Style.print_name(style: Style, path: [u8], color: str, location: Option<[u8]>, mut out: Output) needs { std.sys.Stdio } {
+    if style.color && color != "" {
+        out.push(BOLD)
+        out.push(color)
+    }
+    if location is .Some(directory) {
+        out.push("\x1b]8;;file://")
+        if !path.starts_with(b"/") {
+            out.push_percent_encoded(directory)
+            if !directory.ends_with(b"/") { out.push_byte('/') }
+        }
+        out.push_percent_encoded(path)
+        out.push("\x1b\\")
+    }
+    style.print_text(path, mut out)
+    if location is .Some(_) { out.push("\x1b]8;;\x1b\\") }
+    if style.color { out.push(RESET) }
+}
+
+/// Prints `text`, on a terminal without its control characters.
+pub fn Style.print_text(style: Style, text: [u8], mut out: Output) needs { std.sys.Stdio } {
+    if style.terminal && !is_plain(text) { out.push(printable(text)) } else { out.push(text) }
+}
+
+/// Returns the number of terminal cells that `print_entry` uses.
+pub fn Style.entry_width(style: Style, name: [u8]) -> u16 {
+    let icon: u16 = if style.icons { ICON_WIDTH } else { 0 }
+    icon + (if is_plain(name) { name.len() } else { std.text.str_width(std.text.from_utf8_lossy(printable(name))) }).to_u16()
+}
+
+/// Reports whether each byte of `text` is a printable ASCII character.
+priv fn is_plain(text: [u8]) -> bool {
+    let plain: bool = true
+    for byte in text {
+        if byte < ' ' || byte > '~' { plain = false }
+    }
+    plain
+}
+
+/// Returns `text` with `?` in place of each control character and each invalid byte.
+pub fn printable(text: [u8]) -> std.bytes.Bytes {
+    let shown: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
+    let at: u64 = 0
+    while at < text.len() {
+        let width: u64 = std.bytes.utf8_step(text, at) catch { std.Malformed { .. } => 0 }
+        // A two-byte sequence that starts with 0xc2 and is less than 0xc2a0 is a control character.
+        let control: bool = text[at] < ' ' || text[at] == 0x7f || (text[at] == 0xc2 && width == 2 && text[at + 1] < 0xa0)
+        if width == 0 || control { shown.push_byte('?') } else { shown.push_bytes(text[at..at + width]) }
+        at += std.num.max(width, 1)
+    }
+    shown
+}

@@ -1,0 +1,292 @@
+namespace lsb
+
+layer TestAccounts: AccountNames {
+    fn user(uid: u32) -> Option<str> { .Some("owner") }
+    fn group(gid: u32) -> Option<str> { .Some("staff") }
+}
+
+const PLAIN: Style = Style { terminal: false, color: false, hyperlinks: false, icons: false, line_width: 80 }
+
+struct Printed {
+    text: str
+    messages: str
+    complete: bool
+}
+
+/// Prints `paths` and returns what goes to the two standard streams.
+priv fn print_paths(paths: Vec<str>, options: Options, style: Style) -> Printed
+    needs { std.os.Libc, std.os.FdAtSys, FileCalls, std.tasks.Tasks }
+    fails { std.Malformed }
+{
+    provide { AccountNames = TestAccounts, std.sys.Clock = std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        let out: Output = Output {}
+        let chosen: Options = options
+        chosen.operands = paths.len()
+        for path in paths { list_path(path, chosen, style, mut out) }
+        out.flush()
+        Printed { text: std.sys.Stdio.Capture.stdout_text()?, messages: std.sys.Stdio.Capture.stderr_text()?, complete: out.complete }
+    }
+}
+
+/// Runs `check` with the path of an empty directory.
+priv fn with_directory(check: |str| -> () fails E) needs { std.sys.Env, std.sys.Fs } fails { E, std.sys.IoError } {
+    let directory = std.r#test.TempDir.with_prefix("lsb")?
+    defer std.r#test.TempDir.close_quiet(move directory)
+    check(directory.path())?
+}
+
+layer Host = { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.os.FdAtSys, FileCalls }
+
+priv fn set_time(path: str, seconds: i64) needs { std.os.Libc } fails { std.os.Errno } {
+    let time: std.os.Timespec = std.os.Timespec { sec: seconds, nsec: 0 }
+    std.os.utimens(path, std.os.FileTimes { access: time, modified: time }, 0)?
+}
+
+test "a terminal without a window size uses the default line width" {
+    let window: std.sys.Winsize = std.sys.Winsize { cols: 0, rows: 0, x_pixels: 0, y_pixels: 0 }
+    let style: Style = Style.for_output(Options {}, .Some(window), "dumb", "C")
+    assert style.terminal && style.line_width == 80
+}
+
+test "automatic icons and tree guides depend on the terminal and the character encoding" {
+    let window: Option<std.sys.Winsize> = .Some(std.sys.Winsize { cols: 80, rows: 25, x_pixels: 0, y_pixels: 0 })
+    let normal: Style = Style.for_output(Options {}, window, "xterm", "en_US.utf8@variant")
+    assert !normal.ascii && normal.icons && normal.color && normal.hyperlinks
+    let console: Style = Style.for_output(Options {}, window, "linux", "C.UTF-8")
+    assert !console.ascii && !console.icons && console.color && !console.hyperlinks
+    let basic: Style = Style.for_output(Options {}, window, "dumb", "C.UTF-8")
+    assert basic.ascii && !basic.icons && !basic.color && !basic.hyperlinks
+    let latin: Style = Style.for_output(Options {}, window, "xterm", "fr_FR.ISO-8859-1")
+    assert latin.ascii && !latin.icons
+    let forced: Style = Style.for_output(Options { icons: .Always, color: .Always }, window, "dumb", "C")
+    assert forced.icons && forced.color
+}
+
+test "a directory has one line for each name in natural order, directories first" {
+    provide { Host, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        with_directory({ path =>
+            for name in ["e_10", "e_2", "e_1", ".hidden"] { std.sys.write_text("$path/$name", "")? }
+            std.sys.Fs.make_dir_all("$path/z")?
+            assert print_paths(["$path"], Options {}, PLAIN)?.text == "z\ne_1\ne_2\ne_10\n"
+            assert print_paths(["$path"], Options { directories_first: false, reverse: true }, PLAIN)?.text == "z\ne_10\ne_2\ne_1\n"
+            assert print_paths(["$path"], Options { almost_all: true }, PLAIN)?.text == "z\n.hidden\ne_1\ne_2\ne_10\n"
+            assert print_paths(["$path"], Options { all: true }, PLAIN)?.text == ".\n..\nz\n.hidden\ne_1\ne_2\ne_10\n"
+        })?
+    }
+}
+
+test "lsr issue 11: each of more than 256 entries has its metadata" {
+    provide { Host, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        with_directory({ path =>
+            for i in 0..600 { std.sys.write_text("$path/file$i", "four")? }
+            let printed: Printed = print_paths(["$path"], Options { long: true }, PLAIN)?
+            let lines: Vec<str> = printed.text.trim_end().split("\n")
+            assert lines.len() == 600
+            for i in 0..lines.len() {
+                assert lines[i].starts_with("-rw") && lines[i].contains(" owner staff 4 B ") && lines[i].ends_with(" file$i")
+            }
+            assert printed.complete
+        })?
+    }
+}
+
+test "lsr issue 4: a file from the first second of 1970 has a row" {
+    provide { Host, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        with_directory({ path =>
+            std.sys.write_text("$path/old", "")?
+            set_time("$path/old", 1)?
+            let printed: Printed = print_paths(["$path"], Options { long: true }, PLAIN)?
+            assert printed.text.ends_with(" owner staff 0 B  1 Jan  0:00 old\n")
+        })?
+    }
+}
+
+test "lsr issue 5: a missing path gives a message, and the other paths have a listing" {
+    provide { Host, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        with_directory({ path =>
+            std.sys.write_text("$path/file", "")?
+            let printed: Printed = print_paths(["$path/none", "$path"], Options {}, PLAIN)?
+            assert printed.messages == "lsb: $path/none: No such file or directory\n"
+            assert printed.text == "$path:\nfile\n"
+            assert !printed.complete
+        })?
+    }
+}
+
+test "lsr issue 3: a file can be an operand" {
+    provide { Host, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        with_directory({ path =>
+            std.sys.write_text("$path/file", "four")?
+            assert print_paths(["$path/file"], Options {}, PLAIN)?.text == "file\n"
+            assert print_paths(["$path/file"], Options { tree: .Some(std.u64.MAX) }, PLAIN)?.text == "file\n"
+            assert print_paths(["$path/file"], Options { long: true }, PLAIN)?.text.contains(" owner staff 4 B ")
+            assert print_paths(["$path/file/"], Options {}, PLAIN)?.messages == "lsb: $path/file/: Not a directory\n"
+        })?
+    }
+}
+
+test "an empty directory has a header if there is more than one path" {
+    provide { Host, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        with_directory({ path =>
+            std.sys.Fs.make_dir_all("$path/a")?
+            std.sys.Fs.make_dir_all("$path/b")?
+            assert print_paths(["$path/a"], Options {}, PLAIN)?.text == ""
+            assert print_paths(["$path/a", "$path/b"], Options {}, PLAIN)?.text == "$path/a:\n\n$path/b:\n"
+        })?
+    }
+}
+
+test "a symbolic link shows its target, also if the target is missing" {
+    provide { Host, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        with_directory({ path =>
+            std.sys.write_text("$path/file", "four")?
+            std.os.symlink("file", "$path/good")?
+            std.os.symlink("none", "$path/lost")?
+            let printed: Printed = print_paths(["$path"], Options { long: true }, PLAIN)?
+            assert printed.text.contains(" good -> file\n") && printed.text.contains(" lost -> none\n")
+            assert printed.complete
+            let color: Style = PLAIN
+            color.color = true
+            let text: str = print_paths(["$path"], Options { long: true }, color)?.text
+            assert text.contains("-> \x1b[1m\x1b[36mfile\x1b[m\n") && text.contains("-> \x1b[1m\x1b[31mnone\x1b[m\n")
+        })?
+    }
+}
+
+test "a terminal tree summarizes only directories with more than 32 visible entries" {
+    provide { Host, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        with_directory({ path =>
+            std.sys.Fs.make_dir_all("$path/top")?
+            for i in 1..=32 { std.sys.write_text("$path/top/file$i", "")? }
+            std.sys.write_text("$path/top/.hidden", "")?
+            let terminal: Style = PLAIN
+            terminal.terminal = true
+            let options: Options = Options { tree: .Some(0) }
+            assert print_paths(["$path/top"], options, terminal)?.text.ends_with("└─ file32\n")
+            options.all = true
+            assert print_paths(["$path/top"], options, terminal)?.text == "top\n└─ … 33 entries\n"
+            let full: Printed = print_paths(["$path/top"], options, PLAIN)?
+            assert full.text.lines().len() == 34
+            options.summarize = .Some(false)
+            assert print_paths(["$path/top"], options, terminal)?.text == full.text
+            assert print_paths(["$path/top"], Options { all: true, columns: .Some(false) }, terminal)?.text.lines().len() == 35
+        })?
+    }
+}
+
+test "an explicit tree summary counts across reads and keeps the next branch" {
+    provide { Host, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        with_directory({ path =>
+            std.sys.Fs.make_dir_all("$path/top/big/sub")?
+            for i in 0..300 { std.sys.write_text("$path/top/big/file$i", "")? }
+            std.sys.write_text("$path/top/big/sub/leaf", "")?
+            std.sys.write_text("$path/top/end", "")?
+            let options: Options = Options { tree: .Some(2), summarize: .Some(true) }
+            let printed: Printed = print_paths(["$path/top", "$path/top/big"], options, PLAIN)?
+            assert printed.text == "top\n├─ big\n│  └─ … 301 entries\n└─ end\n\nbig\n└─ … 301 entries\n"
+            let ascii: Style = Style.for_output(options, .None, "xterm", "C")
+            assert print_paths(["$path/top"], options, ascii)?.text == "top\n|- big\n|  `- ... 301 entries\n`- end\n"
+            assert printed.complete
+        })?
+    }
+}
+
+test "terminal errors use ! instead of a branch, piped errors go to standard error" {
+    if std.os.current_euid() == .Some(0) { return }
+    provide { Host, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        with_directory({ path =>
+            std.sys.Fs.make_dir_all("$path/top/private/sub")?
+            std.sys.write_text("$path/top/[denied]", "")?
+            std.sys.write_text("$path/top/Permission denied", "")?
+            let dir: std.os.DirFd = std.os.DirFd.open_dir("$path/top/private")?
+            defer std.os.DirFd.close_quiet(move dir)
+            let options: Options = Options { tree: .Some(2), by_time: true }
+            let terminal: Style = PLAIN
+            terminal.terminal = true
+            std.os.fchmod(dir.raw_fd(), 0)?
+            let denied: Printed = print_paths(["$path/top"], options, terminal)?
+            let pipe: Printed = print_paths(["$path/top"], options, PLAIN)?
+            std.os.fchmod(dir.raw_fd(), 0o400)?
+            let names: Printed = print_paths(["$path/top"], options, terminal)?
+            std.os.fchmod(dir.raw_fd(), 0o700)?
+            assert denied.text == "top\n├─ private\n│  !  Permission denied\n├─ Permission denied\n└─ [denied]\n"
+            assert denied.messages == "" && !denied.complete
+            assert pipe.text == "top\n├─ private\n├─ Permission denied\n└─ [denied]\n"
+            assert pipe.messages == "lsb: $path/top/private: Permission denied\n" && !pipe.complete
+            assert names.text == "top\n├─ private\n│  └─ sub\n│     !  Permission denied\n├─ Permission denied\n└─ [denied]\n"
+            assert names.messages == "" && !names.complete
+        })?
+    }
+}
+
+test "the tree sorts each level and does not show the parent directory" {
+    provide { Host, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        with_directory({ path =>
+            std.sys.Fs.make_dir_all("$path/top/sub")?
+            for name in ["old", "new", "mid"] { std.sys.write_text("$path/top/sub/$name", "")? }
+            set_time("$path/top/sub/old", 100)?
+            set_time("$path/top/sub/mid", 200)?
+            set_time("$path/top/sub/new", 300)?
+            std.sys.write_text("$path/top/.last", "")?
+            let options: Options = Options { all: true, by_time: true, tree: .Some(std.u64.MAX) }
+            assert print_paths(["$path/top"], options, PLAIN)?.text == "top\n├─ sub\n│  ├─ new\n│  ├─ mid\n│  └─ old\n└─ .last\n"
+            options.tree = .Some(0)
+            assert print_paths(["$path/top/"], options, PLAIN)?.text == "top\n├─ sub\n└─ .last\n"
+        })?
+    }
+}
+
+test "a tree shows a link to an ancestor once and stops at the requested depth" {
+    provide { Host, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        with_directory({ path =>
+            std.sys.Fs.make_dir_all("$path/root/a/b")?
+            std.sys.write_text("$path/root/a/b/leaf", "")?
+            std.os.symlink("..", "$path/root/a/up")?
+            let options: Options = Options { tree: .Some(1) }
+            assert print_paths(["$path/root"], options, PLAIN)?.text == "root\n└─ a\n   ├─ b\n   └─ up\n"
+            options.tree = .Some(std.u64.MAX)
+            let printed: Printed = print_paths(["$path/root"], options, PLAIN)?
+            assert printed.text == "root\n└─ a\n   ├─ b\n   │  └─ leaf\n   └─ up\n"
+            assert printed.complete
+        })?
+    }
+}
+
+test "a terminal tree colors the root and guides and encodes every part of a hyperlink" {
+    provide { Host, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        with_directory({ path =>
+            std.sys.Fs.make_dir_all("$path/top/a\x1b b")?
+            std.sys.write_text("$path/top/a\x1b b/leaf", "")?
+            let style: Style = Style { terminal: true, color: true, icons: true, hyperlinks: true, line_width: 80 }
+            let printed: Printed = print_paths(["$path/top"], Options { tree: .Some(1) }, style)?
+            assert printed.text.starts_with("${BLUE}${DIRECTORY_ICON.glyph}$RESET $BOLD${BLUE}top$RESET\n${GRAY}└─ $RESET")
+            assert printed.text.contains("/top/a%1B%20b\x1b\\a? b")
+            assert printed.text.contains("/top/a%1B%20b/leaf\x1b\\leaf")
+        })?
+    }
+}
+
+test "a control character does not go to a terminal, and a hyperlink has only URI characters" {
+    provide { Host, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        with_directory({ path =>
+            std.sys.write_text("$path/a\x1b[2J b", "")?
+            assert print_paths(["$path"], Options {}, PLAIN)?.text == "a\x1b[2J b\n"
+            let style: Style = PLAIN
+            style.terminal = true
+            assert print_paths(["$path"], Options {}, style)?.text == "a?[2J b\n"
+            style.hyperlinks = true
+            assert print_paths(["$path"], Options {}, style)?.text.ends_with("/a%1B%5B2J%20b\x1b\\a?[2J b\x1b]8;;\x1b\\\n")
+        })?
+    }
+}
+
+test "the columns align by terminal cells, not by bytes" {
+    provide { Host, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        with_directory({ path =>
+            for name in ["日本", "a", "b", "c"] { std.sys.write_text("$path/$name", "")? }
+            let style: Style = PLAIN
+            style.line_width = 8
+            assert print_paths(["$path"], Options { columns: .Some(true) }, style)?.text == "a  c\nb  日本\n"
+        })?
+    }
+}

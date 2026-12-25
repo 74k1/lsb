@@ -1,0 +1,196 @@
+/// Reads one path and prints it in the format that the options select.
+namespace lsb
+
+const NAME_MAX: u64 = 255
+const O_PATH: i32 = 0x200000
+
+/// The entries of a directory, or one file.
+pub struct Listing {
+    /// The path from the command line.
+    path: [u8]
+    /// The descriptor of the directory.
+    dir: i32
+    /// The bytes that contain the names of the entries, each with a NUL after it.
+    records: [u8]
+    entries: [Entry]
+    /// The entries in display order.
+    ranks: [Rank]
+    /// The absolute path of the directory. If it is not set, the names have no hyperlinks.
+    location: Option<[u8]>
+}
+
+/// Prints the directory or the file `path`, or a message if it cannot be read.
+pub fn list_path(path: [u8], options: Options, style: Style, mut out: Output)
+    needs { std.os.Libc, std.os.FdAtSys, FileCalls, AccountNames, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio }
+{
+    let result: Result<(), std.os.Errno> = match try std.os.DirFd.open_dir_bytes(path) {
+        .Ok(dir) => {
+            defer std.os.DirFd.close_quiet(move dir)
+            try list_directory(path, dir.raw_fd(), options, style, mut out)
+        },
+        .Err(error) => try list_file(path, error, options, style, mut out),
+    }
+    if result is .Err(error) { out.report(path, error) }
+}
+
+priv fn list_directory(path: [u8], dir: i32, options: Options, style: Style, mut out: Output)
+    needs { std.os.Libc, std.os.FdAtSys, FileCalls, AccountNames, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio }
+    fails { std.os.Errno }
+{
+    // A small directory does not use the heap: the first allocation takes longer than the listing.
+    let start: [u8; 1024] = [0; 1024]
+    let filled: Filled = read_records(dir, mut start)?
+    let records: [u8] = start[..filled.length]
+    if !filled.ended {
+        return list_page(path, dir, records, options, style, mut out)?
+    }
+    // EOF leaves room for a 280-byte record. At most (1024 - 280) / 24 records precede it.
+    let entries: [Entry; 32] = [Entry {}; 32]
+    let ranks: [Rank; 32] = [Rank {}; 32]
+    let count: u64 = decode_entries(records, options, mut entries)
+    show_entries(path, dir, records, mut entries[..count], mut ranks, options, style, mut out)
+}
+
+// Keep the full page and its arrays out of the frame for small directories.
+@inline(never)
+priv fn list_page(path: [u8], dir: i32, first: [u8], options: Options, style: Style, mut out: Output)
+    needs { std.os.Libc, std.os.FdAtSys, FileCalls, AccountNames, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio }
+    fails { std.os.Errno }
+{
+    let page: [u8; 4096] = [0; 4096]
+    std.slice.copy_bytes(mut page, first)
+    let filled: Filled = read_records(dir, mut page[first.len()..])?
+    let records: [u8] = page[..first.len() + filled.length]
+    if !filled.ended {
+        match read_directory(dir, records, options, options.tree_limit(style.terminal))? {
+            .Summary(count) => print_summary(path, "", count, style, mut out),
+            .Entries(bytes, entries) => {
+                let ranks: Vec<Rank> = Vec.filled(entries.len(), Rank {})
+                show_entries(path, dir, bytes, mut entries, mut ranks, options, style, mut out)
+            },
+        }
+        return
+    }
+    let entries: [Entry; 170] = [Entry {}; 170]
+    let ranks: [Rank; 170] = [Rank {}; 170]
+    let count: u64 = decode_entries(records, options, mut entries)
+    show_entries(path, dir, records, mut entries[..count], mut ranks, options, style, mut out)
+}
+
+priv fn show_entries(path: [u8], dir: i32, records: [u8], mut entries: [Entry], mut ranks: [Rank], options: Options, style: Style, mut out: Output)
+    needs { std.os.Libc, std.os.FdAtSys, FileCalls, AccountNames, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio }
+{
+    if entries.len() > options.tree_limit(style.terminal) { print_summary(path, "", entries.len(), style, mut out); return }
+    let shown: u64 = arrange(path, dir, records, mut entries, mut ranks, options, style, mut out)
+    print_listing(path, dir, records, entries[..shown], ranks[..shown], options, style, mut out)
+}
+
+/// `error` is the reason that `path` did not open as a directory.
+/// Out of line, because each inlined buffer adds pages to the stack frame of the caller.
+@inline(never)
+priv fn list_file(path: [u8], error: std.os.Errno, options: Options, style: Style, mut out: Output)
+    needs { std.os.Libc, std.os.FdAtSys, FileCalls, AccountNames, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio }
+    fails { std.os.Errno }
+{
+    let split: u64 = path.len()
+    while split > 0 && path[split - 1] != '/' { split -= 1 }
+    // `records` holds the path of the parent directory and the name, each with a NUL after it.
+    let records: [u8; 4096] = [0; 4096]
+    if split == path.len() || path.len() - split > NAME_MAX || path.len() + 3 > records.len() { fail error }
+    let parent: [u8] = if split == 0 { b"." } else { path[..split] }
+    let name_at: u64 = parent.len() + 1
+    std.slice.copy_bytes(mut records, parent)
+    std.slice.copy_bytes(mut records[name_at..], path[split..])
+    // The user can have permission to search the parent directory, but not to read it.
+    let dir: std.os.DirFd = std.os.DirFd.from_raw(FileCalls.openat(std.os.AT_FDCWD, records, O_PATH | std.os.o_directory() | std.os.O_CLOEXEC)?)
+    defer std.os.DirFd.close_quiet(move dir)
+    let entries: [Entry; 1] = [Entry { name_at: name_at.to_u32(), name_len: (path.len() - split).to_u16() }]
+    if read_metadata(dir.raw_fd(), records, mut entries) == 0 || entries[0].error != 0 || entries[0].kind == .Directory { fail error }
+    let ranks: [Rank; 1] = [Rank {}]
+    rank_entries(records, entries, options, style, mut ranks)
+    let format: Options = if options.tree is .Some(_) { Options { columns: .Some(false) } } else { options }
+    print_listing(path, dir.raw_fd(), records, entries, ranks, format, style, mut out)
+}
+
+/// Reads the metadata that the format needs, and puts the entries in display order into `ranks`.
+/// Returns the number of entries that remain at the start of `entries` and `ranks`.
+pub fn arrange(path: [u8], dir: i32, records: [u8], mut entries: [Entry], mut ranks: [Rank], options: Options, style: Style, mut out: Output) -> u64
+    needs { FileCalls, std.tasks.Tasks, std.sys.Stdio }
+{
+    let count: u64 = entries.len()
+    let needed: bool = (options.long && options.tree is .None) || options.by_time || style.color || style.icons
+    let metadata: bool = needed || entries.any({ entry => entry.kind == .Unknown })
+    if metadata { count = read_metadata(dir, records, mut entries) }
+    if metadata && options.tree is .None {
+        for entry in entries[..count] {
+            if entry.error != 0 { out.report(join_path(path, entry.name(records)), std.os.Errno { code: entry.error.to_i32() }) }
+        }
+    }
+    rank_entries(records, entries[..count], options, style, mut ranks[..count])
+    count
+}
+
+priv fn print_listing(path: [u8], dir: i32, records: [u8], entries: [Entry], ranks: [Rank], options: Options, style: Style, mut out: Output)
+    needs { std.os.Libc, std.os.FdAtSys, FileCalls, AccountNames, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio }
+{
+    let listing: Listing = Listing { path, dir, records, entries, ranks, location: .None }
+    if !style.hyperlinks {
+        print_format(listing, options, style, mut out)
+        return
+    }
+    print_linked(listing, options, style, mut out)
+}
+
+@inline(never)
+priv fn print_linked(source: Listing, options: Options, style: Style, mut out: Output)
+    needs { std.os.Libc, std.os.FdAtSys, FileCalls, AccountNames, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio }
+{
+    let buffer: [u8; 4096] = [0; 4096]
+    let listing: Listing = source
+    let dir: i32 = listing.dir
+    listing.location = read_link(std.os.AT_FDCWD, "/proc/self/fd/$dir\x00", mut buffer)
+    print_format(listing, options, style, mut out)
+}
+
+priv fn print_format(listing: Listing, options: Options, style: Style, mut out: Output)
+    needs { std.os.Libc, std.os.FdAtSys, FileCalls, AccountNames, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio }
+{
+    if options.tree is .Some(depth) {
+        print_title(listing.path, style, mut out)
+        print_tree(listing, "", depth, options, style, mut out)
+        return
+    }
+    if !out.is_empty() { out.push_byte('\n') }
+    if options.operands > 1 {
+        style.print_text(listing.path, mut out)
+        out.push(":\n")
+    }
+    if options.long {
+        print_long(listing, style, mut out)
+    } else if options.columns ?? style.terminal {
+        print_columns(listing, style, mut out)
+    } else {
+        for rank in listing.ranks {
+            style.print_entry(listing, listing.entry(rank), mut out)
+            out.push_byte('\n')
+        }
+    }
+}
+
+pub fn Listing.entry(listing: Listing, rank: Rank) -> Entry {
+    listing.entries[rank.index.to_u64()]
+}
+
+/// Returns the text of the symbolic link `path`, which must have a NUL at its end.
+pub fn read_link(dir: i32, path: [u8], mut buffer: [u8]) -> Option<[u8]> from { buffer } needs { FileCalls } {
+    let length: i64 = FileCalls.readlinkat(dir, path, mut buffer) catch { std.os.Errno { .. } => return .None };
+    .Some(buffer[..length.to_u64()])
+}
+
+pub fn join_path(directory: [u8], name: [u8]) -> std.bytes.Bytes {
+    let path: std.bytes.Bytes = std.bytes.Bytes.with_capacity(directory.len() + 1 + name.len())
+    path.push_bytes(directory)
+    if !directory.ends_with(b"/") { path.push_byte('/') }
+    path.push_bytes(name)
+    path
+}

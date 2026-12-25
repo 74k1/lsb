@@ -1,0 +1,67 @@
+/// The column format: the entries go down each column, then to the next column.
+namespace lsb
+
+const GAP: u64 = 2
+const COLUMNS_MAX: u64 = 256
+
+pub struct Grid {
+    rows: u64
+    columns: u64
+    /// The number of columns that have `rows` entries. Each other column has one entry less.
+    full: u64
+    /// The width of each column, without the gap.
+    widths: [u16; 256]
+}
+
+/// Returns the grid with the most columns that fits in `line_width`, or a grid of one column.
+pub fn Grid.fit(ranks: [Rank], line_width: u64) -> Grid {
+    let count: u64 = ranks.len()
+    let grid: Grid = Grid { rows: count, columns: 1, full: 1, widths: [0; 256] }
+    let columns: u64 = std.num.min(std.num.min(line_width / GAP + 1, COLUMNS_MAX), count)
+    while columns > 0 {
+        grid.columns = columns
+        grid.rows = (count + columns - 1) / columns
+        grid.full = columns - (grid.rows * columns - count)
+        if grid.measure(ranks, line_width) <= line_width { break }
+        columns -= 1
+    }
+    grid
+}
+
+/// Sets the width of each column. Returns the width of a line.
+priv fn Grid.measure(mut grid: Grid, ranks: [Rank], limit: u64) -> u64 {
+    let line: u64 = (grid.columns - 1) * GAP
+    for column in 0..grid.columns {
+        let start: u64 = grid.index_of(0, column)
+        let widest: u16 = 0
+        for rank in ranks[start..start + grid.height_of(column)] { widest = std.num.max(widest, rank.width) }
+        grid.widths[column] = widest
+        line += widest.to_u64()
+        if line > limit { break }
+    }
+    line
+}
+
+pub fn Grid.height_of(grid: Grid, column: u64) -> u64 {
+    if column < grid.full { grid.rows } else { grid.rows - 1 }
+}
+
+pub fn Grid.index_of(grid: Grid, row: u64, column: u64) -> u64 {
+    column * grid.rows - column.saturating_sub(grid.full) + row
+}
+
+@inline(never)
+pub fn print_columns(listing: Listing, style: Style, mut out: Output) needs { std.sys.Stdio } {
+    let grid: Grid = Grid.fit(listing.ranks, style.line_width)
+    for row in 0..grid.rows {
+        let gap: u64 = 0
+        for column in 0..grid.columns {
+            if row >= grid.height_of(column) { break }
+            let rank: Rank = listing.ranks[grid.index_of(row, column)]
+            out.push_spaces(gap)
+            style.print_entry(listing, listing.entry(rank), mut out)
+            gap = (grid.widths[column] - rank.width).to_u64() + GAP
+        }
+        out.push_byte('\n')
+    }
+}

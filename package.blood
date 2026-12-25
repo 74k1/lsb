@@ -1,0 +1,6 @@
+Package {
+    name: "lsb"
+    entry: "lsb.main"
+    src: "src"
+    ffi: Ffi { symbols: ["getpwuid", "getgrgid", "openat", "readlinkat", "statx"] }
+}

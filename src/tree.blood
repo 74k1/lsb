@@ -1,0 +1,93 @@
+/// The tree format: the levels below a directory, with lines that connect them.
+namespace lsb
+
+const NO_LINE: str = "   "
+
+/// Prints the entries of `listing` and `depth` levels below them. `prefix` goes before each line.
+@inline(never)
+pub fn print_tree(listing: Listing, prefix: str, depth: u64, options: Options, style: Style, mut out: Output)
+    needs { std.os.Libc, std.os.FdAtSys, FileCalls, std.tasks.Tasks, std.sys.Stdio }
+{
+    let branch: str = if style.ascii { "|- " } else { "├─ " }
+    let last_branch: str = if style.ascii { "`- " } else { "└─ " }
+    let line: str = if style.ascii { "|  " } else { "│  " }
+    for i in 0..listing.ranks.len() {
+        if out.error is .Some(_) { return }
+        let last: bool = i + 1 == listing.ranks.len()
+        let entry: Entry = listing.entry(listing.ranks[i])
+        if style.color { out.push(GRAY) }
+        out.push(prefix)
+        out.push(if last { last_branch } else { branch })
+        if style.color { out.push(RESET) }
+        style.print_entry(listing, entry, mut out)
+        out.push_byte('\n')
+        let code: i32 = entry.error.to_i32()
+        if code == 0 && (entry.kind != .Directory || depth == 0) { continue }
+        let deeper: str = "$prefix${if last { NO_LINE } else { line }}"
+        if code == 0 {
+            let .Err(error) = try print_level(listing, entry, deeper, depth - 1, options, style, mut out) else { continue }
+            code = error.code
+        }
+        if style.terminal && (code == std.os.EACCES || code == std.os.EPERM) {
+            if style.color { out.push(GRAY) }
+            out.push(deeper)
+            out.push("!  ")
+            out.push(std.os.Errno { code }.message())
+            if style.color { out.push(RESET) }
+            out.complete = false
+            out.push_byte('\n')
+        } else {
+            out.report(join_path(listing.path, entry.name(listing.records)), std.os.Errno { code })
+        }
+    }
+}
+
+/// Open one component at a time. A descendant path can exceed PATH_MAX.
+priv fn print_level(parent: Listing, entry: Entry, prefix: str, depth: u64, options: Options, style: Style, mut out: Output)
+    needs { std.os.Libc, std.os.FdAtSys, FileCalls, std.tasks.Tasks, std.sys.Stdio }
+    fails { std.os.Errno }
+{
+    let flags: i32 = std.os.o_directory() | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let dir: std.os.DirFd = std.os.DirFd.from_raw(FileCalls.openat(parent.dir, parent.records[entry.name_at.to_u64()..], flags)?)
+    defer std.os.DirFd.close_quiet(move dir)
+    let name: [u8] = entry.name(parent.records)
+    let path: std.bytes.Bytes = join_path(parent.path, name)
+    match read_directory(dir.raw_fd(), [], options, options.tree_limit(style.terminal))? {
+        .Summary(count) => print_summary(path, prefix, count, style, mut out),
+        .Entries(records, entries) => {
+            let ranks: Vec<Rank> = Vec.filled(entries.len(), Rank {})
+            let shown: u64 = arrange(path, dir.raw_fd(), records, mut entries, mut ranks, options, style, mut out)
+            let location: std.bytes.Bytes = if parent.location is .Some(base) { join_path(base, name) } else { std.bytes.Bytes.new() }
+            let place: Option<[u8]> = if location.is_empty() { .None } else { .Some(location.view_range(0, location.len())) }
+            let listing: Listing = Listing { path, dir: dir.raw_fd(), records, entries: entries[..shown], ranks: ranks[..shown], location: place }
+            print_tree(listing, prefix, depth, options, style, mut out)
+        },
+    }
+}
+
+pub fn print_summary(path: [u8], prefix: str, count: u64, style: Style, mut out: Output) needs { FileCalls, std.sys.Stdio } {
+    if prefix.is_empty() { print_title(path, style, mut out) }
+    if style.color { out.push(GRAY) }
+    out.push(prefix)
+    out.push(if style.ascii { "`- ... " } else { "└─ … " })
+    out.push_number(count, 0)
+    out.push(" entries")
+    if style.color { out.push(RESET) }
+    out.push_byte('\n')
+}
+
+/// Prints the last component of `path`, or the name of the working directory if `path` is ".".
+@inline(never)
+pub fn print_title(path: [u8], style: Style, mut out: Output) needs { FileCalls, std.sys.Stdio } {
+    if !out.is_empty() { out.push_byte('\n') }
+    let buffer: [u8; 4096] = [0; 4096]
+    let full: [u8] = if path.eq(b".") { read_link(std.os.AT_FDCWD, b"/proc/self/cwd\x00", mut buffer) ?? path } else { path }
+    let end: u64 = full.len()
+    while end > 1 && full[end - 1] == '/' { end -= 1 }
+    let start: u64 = end
+    while start > 0 && full[start - 1] != '/' { start -= 1 }
+    // The path "/" has no last component.
+    if style.icons { style.print_icon(DIRECTORY_ICON, mut out) }
+    style.print_name(full[std.num.min(start, end - 1)..end], BLUE, .None, mut out)
+    out.push_byte('\n')
+}

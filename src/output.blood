@@ -1,0 +1,94 @@
+/// The standard output with a buffer, and the messages on the standard error.
+namespace lsb
+
+const HEX_DIGITS: [u8; 16] = b"0123456789ABCDEF"
+const OUTPUT_BYTES: u64 = 2048
+
+pub struct Output {
+    program: str = "lsb"
+    buffer: [u8; 2048] = [0; 2048]
+    used: u64 = 0
+    /// The first write error. The output after it is lost.
+    error: Option<std.sys.IoError> = .None
+    /// Whether a part of the output is not in the buffer any more.
+    flushed: bool = false
+    /// Whether all paths and entries were read.
+    complete: bool = true
+}
+
+@inline(always)
+pub fn Output.push_byte(mut out: Output, byte: u8) needs { std.sys.Stdio } {
+    if out.used == OUTPUT_BYTES { out.flush() }
+    out.buffer[out.used] = byte
+    out.used += 1
+}
+
+/// Appends text or raw bytes.
+pub fn Output.push(mut out: Output, bytes: [u8]) needs { std.sys.Stdio } {
+    let rest: [u8] = bytes
+    while rest.len() > OUTPUT_BYTES - out.used {
+        let room: u64 = OUTPUT_BYTES - out.used
+        std.slice.copy_bytes(mut out.buffer[out.used..], rest[..room])
+        out.used = OUTPUT_BYTES
+        out.flush()
+        rest = rest[room..]
+    }
+    std.slice.copy_bytes(mut out.buffer[out.used..], rest)
+    out.used += rest.len()
+}
+
+pub fn Output.push_spaces(mut out: Output, count: u64) needs { std.sys.Stdio } {
+    for _ in 0..count { out.push_byte(' ') }
+}
+
+/// Appends `number` in decimal, with spaces before it that fill `width`.
+pub fn Output.push_number(mut out: Output, number: u64, width: u64) needs { std.sys.Stdio } {
+    let digits: [u8; 20] = [0; 20]
+    let start: u64 = digits.len()
+    let rest: u64 = number
+    loop {
+        start -= 1
+        digits[start] = '0' + (rest % 10).to_u8()
+        rest /= 10
+        if rest == 0 { break }
+    }
+    out.push_spaces(width.saturating_sub(digits.len() - start))
+    out.push(digits[start..])
+}
+
+pub fn Output.is_empty(out: Output) -> bool {
+    out.used == 0 && !out.flushed
+}
+
+@inline(never)
+pub fn Output.flush(mut out: Output) needs { std.sys.Stdio } {
+    if out.error is .None {
+        try { std.sys.Stdio.write_out(out.buffer[..out.used])? } catch {
+            error => { out.error = .Some(error) },
+        }
+    }
+    out.used = 0
+    out.flushed = true
+}
+
+/// Sends a message about a path that lsb cannot read.
+@inline(never)
+pub fn Output.report(mut out: Output, path: [u8], error: std.os.Errno) needs { std.sys.Stdio } {
+    if out.used != 0 { out.flush() }
+    let shown: std.bytes.Bytes = printable(path)
+    std.sys.Stdio.eprintln("${out.program}: ${std.text.from_utf8_lossy(shown)}: ${error.message()}")
+    out.complete = false
+}
+
+/// Appends `path` as the path of a URI (RFC 3986, section 3.3).
+pub fn Output.push_percent_encoded(mut out: Output, path: [u8]) needs { std.sys.Stdio } {
+    for byte in path {
+        if std.text.is_ascii_alnum(byte) || std.bytes.find_byte_opt(b"/-._~!$&'()*+,;=:@", byte) is .Some(_) {
+            out.push_byte(byte)
+        } else {
+            out.push_byte('%')
+            out.push_byte(HEX_DIGITS[(byte >> 4).to_u64()])
+            out.push_byte(HEX_DIGITS[(byte & 15).to_u64()])
+        }
+    }
+}
